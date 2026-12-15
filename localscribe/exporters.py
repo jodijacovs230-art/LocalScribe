@@ -1,11 +1,13 @@
 """Excel, subtitle, text, and JSON export functions."""
 from __future__ import annotations
 
+from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, Iterable
 import json
 
 from openpyxl import Workbook
+from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
 from openpyxl.styles import Alignment, Font, PatternFill, Border, Side
 from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.table import Table, TableStyleInfo
@@ -20,30 +22,103 @@ DARK = "172033"
 PALE = "EAF2FF"
 GRID = Side(style="thin", color="DDE4EE")
 
+# Excel's hard per-cell character limit.
+EXCEL_CELL_LIMIT = 32_767
+OVERLONG_MARKER = " [… truncated for Excel; the full text is kept in the LocalScribe transcript]"
+REPLACEMENT_CHARACTER = "\uFFFD"
+
+
+@dataclass
+class ExportIssues:
+    """Content changes forced by the Excel format. The JSON transcript stays authoritative."""
+
+    control_character_cells: int = 0
+    truncated_cells: int = 0
+
+    def __bool__(self) -> bool:
+        return bool(self.control_character_cells or self.truncated_cells)
+
+    def messages(self) -> list[str]:
+        messages = []
+        if self.control_character_cells:
+            messages.append(
+                f"{self.control_character_cells} cell(s) contained control characters Excel cannot store; "
+                f"they were replaced with “{REPLACEMENT_CHARACTER}”."
+            )
+        if self.truncated_cells:
+            messages.append(
+                f"{self.truncated_cells} cell(s) exceeded Excel's {EXCEL_CELL_LIMIT:,}-character limit and are "
+                "visibly marked as truncated."
+            )
+        return messages
+
+
+class WorkbookLockedError(OSError):
+    """The destination workbook is open or locked by another program."""
+
+
+def excel_text(value: Any, issues: ExportIssues | None = None) -> str:
+    """Make text storable in an XLSX cell without silent loss."""
+    text = "" if value is None else str(value)
+    text, replaced = ILLEGAL_CHARACTERS_RE.subn(REPLACEMENT_CHARACTER, text)
+    if replaced and issues is not None:
+        issues.control_character_cells += 1
+    if len(text) > EXCEL_CELL_LIMIT:
+        text = text[:EXCEL_CELL_LIMIT - len(OVERLONG_MARKER)] + OVERLONG_MARKER
+        if issues is not None:
+            issues.truncated_cells += 1
+    return text
+
+
+def _append_row(sheet, values: Iterable[Any], issues: ExportIssues | None) -> None:
+    """Append a row; every string is stored as a literal text cell, never a formula."""
+    row = sheet.max_row + 1 if sheet.max_row > 1 or sheet.cell(1, 1).value is not None else 1
+    for column, value in enumerate(values, start=1):
+        cell = sheet.cell(row=row, column=column)
+        if isinstance(value, str):
+            text = excel_text(value, issues)
+            if text:
+                cell.value = text
+                # openpyxl treats a leading "=" as a formula; force a string cell.
+                cell.data_type = "s"
+        elif value is not None:
+            cell.value = value
+
 
 def _atomic_workbook_save(workbook: Workbook, path: str | Path) -> Path:
     destination = Path(path)
     destination.parent.mkdir(parents=True, exist_ok=True)
     temporary = destination.with_name(destination.stem + ".tmp.xlsx")
-    workbook.save(temporary)
-    temporary.replace(destination)
+    try:
+        workbook.save(temporary)
+        temporary.replace(destination)
+    except PermissionError as error:
+        temporary.unlink(missing_ok=True)
+        raise WorkbookLockedError(
+            f"Could not write “{destination.name}”. It may be open in Excel or another program. "
+            "Close it and try again; your transcript itself is saved."
+        ) from error
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
     return destination
 
 
-def export_transcript_xlsx(transcript: Transcript, path: str | Path) -> Path:
+def export_transcript_xlsx(transcript: Transcript, path: str | Path, issues: ExportIssues | None = None) -> Path:
+    issues = issues if issues is not None else ExportIssues()
     workbook = Workbook()
     sheet = workbook.active
     sheet.title = "Transcript"
-    sheet.append(["#", "Start", "End", "Character name", "Text"])
+    _append_row(sheet, ["#", "Start", "End", "Character name", "Text"], issues)
     for index, segment in enumerate(transcript.segments, start=1):
-        sheet.append([
+        _append_row(sheet, [
             index, format_timecode(segment.start), format_timecode(segment.end),
             segment.speaker or "", segment.text,
-        ])
+        ], issues)
     _style_cue_sheet(sheet, len(transcript.segments))
 
     details = workbook.create_sheet("Details")
-    details.append(["Property", "Value"])
+    _append_row(details, ["Property", "Value"], issues)
     speaker_count = len({segment.speaker for segment in transcript.segments if segment.speaker})
     details_rows = [
         ("Title", transcript.title), ("Created", transcript.display_date),
@@ -55,7 +130,7 @@ def export_transcript_xlsx(transcript: Transcript, path: str | Path) -> Path:
         ("Speaker policy", "Order of appearance · maximum 20 · uncertain cues left blank"),
     ]
     for row in details_rows:
-        details.append(list(row))
+        _append_row(details, list(row), issues)
     _style_header(details, 1, 2)
     details.column_dimensions["A"].width = 24
     details.column_dimensions["B"].width = 85
@@ -136,25 +211,31 @@ def export_txt(transcript: Transcript, path: str | Path, timestamps: bool = True
     return destination
 
 
-def export_comparison_xlsx(comparison: "ComparisonResult", path: str | Path) -> Path:
+def export_comparison_xlsx(comparison: "ComparisonResult", path: str | Path, issues: ExportIssues | None = None) -> Path:
+    issues = issues if issues is not None else ExportIssues()
     workbook = Workbook()
     summary = workbook.active
     summary.title = "Summary"
-    summary.append(["LocalScribe comparison report", ""])
-    summary.append(["Transcript", comparison.transcript_name])
-    summary.append(["Reference", comparison.reference_name])
-    summary.append(["Created", comparison.created_at])
-    summary.append(["Text match", comparison.metrics["similarity"] / 100])
-    summary.append(["Word error rate", comparison.metrics["wer"] / 100])
-    summary.append(["Matched cues", comparison.metrics["matched"]])
-    summary.append(["Missing in transcript", comparison.metrics["missing_in_transcript"]])
-    summary.append(["Extra in transcript", comparison.metrics["extra_in_transcript"]])
-    summary.append(["Average timing delta (s)", comparison.metrics["average_timing_delta"]])
+    summary_rows = [
+        ["LocalScribe comparison report", ""],
+        ["Transcript", comparison.transcript_name],
+        ["Reference", comparison.reference_name],
+        ["Created", comparison.created_at],
+        ["Cue text match", comparison.metrics["similarity"] / 100],
+        ["Word error rate", comparison.metrics["wer"] / 100],
+        ["Matched cues", comparison.metrics["matched"]],
+        ["Missing in transcript", comparison.metrics["missing_in_transcript"]],
+        ["Extra in transcript", comparison.metrics["extra_in_transcript"]],
+        ["Average timing delta (s)", comparison.metrics["average_timing_delta"]],
+        ["Word error rate basis", "All words in time order, independent of cue boundaries"],
+    ]
+    for values in summary_rows:
+        _append_row(summary, values, issues)
     summary["A1"].font = Font(size=16, bold=True, color="FFFFFF")
     summary.merge_cells("A1:B1")
     for cell in summary[1]:
         cell.fill = PatternFill("solid", fgColor=BLUE)
-    for row in range(2, 11):
+    for row in range(2, len(summary_rows) + 1):
         summary.cell(row, 1).font = Font(bold=True, color=DARK)
         if row in (5, 6):
             summary.cell(row, 2).number_format = "0.0%"
@@ -164,17 +245,17 @@ def export_comparison_xlsx(comparison: "ComparisonResult", path: str | Path) -> 
     summary.page_setup.fitToWidth = 1
     summary.page_setup.fitToHeight = 1
     summary.sheet_properties.pageSetUpPr.fitToPage = True
-    summary.print_area = "A1:B10"
+    summary.print_area = f"A1:B{len(summary_rows)}"
 
     sheet = workbook.create_sheet("Comparison")
     headers = [
-        "Status", "Text match", "Timing Δ (s)", "Transcript #", "Transcript start", "Transcript end",
+        "Status", "Cue text match", "Timing Δ (s)", "Transcript #", "Transcript start", "Transcript end",
         "Transcript character", "Transcript text", "Reference #", "Reference start", "Reference end",
         "Reference character", "Reference text",
     ]
-    sheet.append(headers)
+    _append_row(sheet, headers, issues)
     for row in comparison.rows:
-        sheet.append([
+        _append_row(sheet, [
             row.status, row.similarity / 100 if row.similarity else 0,
             row.timing_delta if row.timing_delta is not None else "",
             row.transcript_id or "", format_timecode(row.transcript_start) if row.transcript_start is not None else "",
@@ -183,7 +264,7 @@ def export_comparison_xlsx(comparison: "ComparisonResult", path: str | Path) -> 
             row.reference_id or "", format_timecode(row.reference_start) if row.reference_start is not None else "",
             format_timecode(row.reference_end) if row.reference_end is not None else "",
             row.reference_speaker, row.reference_text,
-        ])
+        ], issues)
     _style_header(sheet, 1, len(headers))
     sheet.freeze_panes = "D2"
     sheet.auto_filter.ref = f"A1:M{sheet.max_row}"

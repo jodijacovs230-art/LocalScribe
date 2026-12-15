@@ -33,24 +33,58 @@ def text_similarity(left: str, right: str) -> float:
     return SequenceMatcher(None, left_normalized, right_normalized).ratio()
 
 
-def _word_distance(left: str, right: str) -> int:
-    """Memory-efficient Levenshtein distance between normalized word lists."""
-    a, b = normalize_text(left).split(), normalize_text(right).split()
-    if len(b) > len(a):
-        a, b = b, a
-    if not b:
-        return len(a)
-    previous = list(range(len(b) + 1))
-    for i, word_a in enumerate(a, start=1):
-        current = [i]
-        for j, word_b in enumerate(b, start=1):
-            current.append(min(
-                current[-1] + 1,
-                previous[j] + 1,
-                previous[j - 1] + (word_a != word_b),
-            ))
-        previous = current
-    return previous[-1]
+def word_edit_distance(hypothesis: list[str], reference: list[str]) -> int:
+    """Exact word-level Levenshtein distance (substitutions + insertions + deletions).
+
+    Uses Myers/Hyyro bit-parallel dynamic programming with Python integers as
+    arbitrary-width bit vectors: O(len(hypothesis) * len(reference) / word size).
+    This keeps whole-episode WER exact without a quadratic pure-Python loop.
+    """
+    m = len(reference)
+    if not m:
+        return len(hypothesis)
+    if not hypothesis:
+        return m
+    peq: dict[str, int] = {}
+    for index, word in enumerate(reference):
+        peq[word] = peq.get(word, 0) | (1 << index)
+    mask = (1 << m) - 1
+    high = 1 << (m - 1)
+    pv, mv, score = mask, 0, m
+    for word in hypothesis:
+        eq = peq.get(word, 0)
+        xv = eq | mv
+        xh = ((((eq & pv) + pv) & mask) ^ pv) | eq
+        ph = mv | (~(xh | pv) & mask)
+        mh = pv & xh
+        if ph & high:
+            score += 1
+        elif mh & high:
+            score -= 1
+        # Global distance: the top DP row increases by one per hypothesis word.
+        ph = ((ph << 1) | 1) & mask
+        mh = (mh << 1) & mask
+        pv = mh | (~(xv | ph) & mask)
+        mv = ph & xv
+    return score
+
+
+def _ordered_words(segments: list[Segment]) -> list[str]:
+    ordered = sorted(segments, key=lambda segment: (segment.start, segment.end))
+    return [word for segment in ordered for word in normalize_text(segment.text).split()]
+
+
+def word_error_rate(generated: list[Segment], reference: list[Segment]) -> tuple[float, int, int]:
+    """Standard WER over the full ordered word sequence, independent of cue boundaries.
+
+    Returns (wer_percent, word_errors, reference_words). With an empty reference,
+    WER is 0% when the transcript is also empty and 100% otherwise.
+    """
+    hypothesis_words, reference_words = _ordered_words(generated), _ordered_words(reference)
+    errors = word_edit_distance(hypothesis_words, reference_words)
+    if not reference_words:
+        return (0.0 if not hypothesis_words else 100.0), errors, 0
+    return round(100 * errors / len(reference_words), 1), errors, len(reference_words)
 
 
 def _timing_similarity(left: Segment, right: Segment) -> float:
@@ -176,11 +210,24 @@ class ComparisonResult:
     rows: list[ComparisonRow]
     metrics: dict[str, float | int] = field(default_factory=dict)
     created_at: str = field(default_factory=lambda: datetime.now().astimezone().isoformat())
+    # Identity/revision of the transcript this report was computed from. None means
+    # the report predates revision tracking and cannot be verified as current.
+    transcript_id: str = ""
+    transcript_revision: int | None = None
+
+    def is_current_for(self, transcript: Transcript) -> bool:
+        if self.transcript_revision is None:
+            return False
+        if self.transcript_id and self.transcript_id != transcript.id:
+            return False
+        return self.transcript_revision == transcript.revision
 
     def save(self, path: str | Path) -> Path:
         destination = Path(path)
         destination.parent.mkdir(parents=True, exist_ok=True)
-        destination.write_text(json.dumps(asdict(self), ensure_ascii=False, indent=2), encoding="utf-8")
+        temporary = destination.with_suffix(".tmp")
+        temporary.write_text(json.dumps(asdict(self), ensure_ascii=False, indent=2), encoding="utf-8")
+        temporary.replace(destination)
         return destination
 
     @classmethod
@@ -192,6 +239,8 @@ class ComparisonResult:
                 key: value for key, value in row.items() if key in ComparisonRow.__dataclass_fields__
             }) for row in data.get("rows", [])],
             metrics=data.get("metrics", {}), created_at=data.get("created_at", ""),
+            transcript_id=str(data.get("transcript_id", "") or ""),
+            transcript_revision=data.get("transcript_revision"),
         )
 
 
@@ -200,7 +249,6 @@ def compare_segments(generated: list[Segment], reference: list[Segment], transcr
     rows: list[ComparisonRow] = []
     similarities: list[float] = []
     timing_deltas: list[float] = []
-    errors = 0
     matched = exact_text = 0
     for generated_index, reference_index in pairs:
         current = generated[generated_index] if generated_index is not None else None
@@ -221,7 +269,6 @@ def compare_segments(generated: list[Segment], reference: list[Segment], transcr
             exact_text += int(same_text)
             similarities.append(similarity)
             timing_deltas.append(abs(delta))
-            errors += _word_distance(current.text, expected.text)
             rows.append(ComparisonRow(
                 status=status, similarity=similarity * 100, timing_delta=delta,
                 transcript_id=current.id, transcript_start=current.start, transcript_end=current.end,
@@ -230,7 +277,6 @@ def compare_segments(generated: list[Segment], reference: list[Segment], transcr
                 reference_text=expected.text, reference_speaker=expected.speaker,
             ))
         elif current:
-            errors += len(normalize_text(current.text).split())
             similarities.append(0.0)
             rows.append(ComparisonRow(
                 status="Missing in reference", transcript_id=current.id,
@@ -238,17 +284,20 @@ def compare_segments(generated: list[Segment], reference: list[Segment], transcr
                 transcript_speaker=current.speaker,
             ))
         elif expected:
-            errors += len(normalize_text(expected.text).split())
             similarities.append(0.0)
             rows.append(ComparisonRow(
                 status="Missing in transcript", reference_id=expected.id,
                 reference_start=expected.start, reference_end=expected.end, reference_text=expected.text,
                 reference_speaker=expected.speaker,
             ))
-    reference_word_count = sum(len(normalize_text(segment.text).split()) for segment in reference)
+    wer, word_errors, reference_word_count = word_error_rate(generated, reference)
     metrics = {
+        # Cue-level text agreement: depends on how cues are split/aligned.
         "similarity": round(100 * sum(similarities) / max(1, len(generated), len(reference)), 1),
-        "wer": round(100 * errors / reference_word_count, 1) if reference_word_count else 0.0,
+        # Recognition accuracy: standard WER over the whole ordered word sequence.
+        "wer": wer,
+        "word_errors": word_errors,
+        "reference_words": reference_word_count,
         "matched": matched,
         "exact": exact_text,
         "missing_in_transcript": sum(row.status == "Missing in transcript" for row in rows),
@@ -260,7 +309,10 @@ def compare_segments(generated: list[Segment], reference: list[Segment], transcr
 
 
 def compare_transcript(transcript: Transcript, reference: list[Segment], reference_name: str = "Reference") -> ComparisonResult:
-    return compare_segments(transcript.segments, reference, transcript.title, reference_name)
+    result = compare_segments(transcript.segments, reference, transcript.title, reference_name)
+    result.transcript_id = transcript.id
+    result.transcript_revision = transcript.revision
+    return result
 
 
 def load_excel_segments(path: str | Path) -> list[Segment]:

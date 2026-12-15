@@ -4,10 +4,8 @@ from __future__ import annotations
 from dataclasses import asdict
 from pathlib import Path
 import json
-import os
-import sys
 
-from PySide6.QtCore import QProcess, QProcessEnvironment, Qt, QUrl
+from PySide6.QtCore import QProcess, Qt, QUrl
 from PySide6.QtGui import QCloseEvent, QDesktopServices
 from PySide6.QtWidgets import (
     QApplication, QFileDialog, QFrame, QHBoxLayout, QLabel, QMainWindow, QMessageBox,
@@ -15,15 +13,16 @@ from PySide6.QtWidgets import (
 )
 
 from .comparison import ComparisonResult, compare_transcript, load_excel_segments
-from .exporters import export_comparison_xlsx, export_srt, export_transcript_xlsx, export_txt
+from .exporters import ExportIssues, export_comparison_xlsx, export_srt, export_transcript_xlsx, export_txt
 from .longform import checkpoint_file, job_fingerprint_options, load_checkpoint, make_job_id
 from .models import Transcript, format_timecode
 from .pages import ComparePage, HomePage, LibraryPage, SettingsPage, TranscriptPage
+from .runner import PROJECT_ROOT, WorkerOutcome, WorkerRunner
 from .settings import ACCURACY_JOB_KEYS, AppSettings, parse_temperature_fallback
 from .theme import stylesheet
 from .widgets import card
 
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
+__all__ = ["MainWindow", "PROJECT_ROOT"]
 
 
 class MainWindow(QMainWindow):
@@ -36,13 +35,10 @@ class MainWindow(QMainWindow):
         self.current_transcript: Transcript | None = None
         self.current_comparison: ComparisonResult | None = None
         self.current_comparison_path = ""
-        self.process: QProcess | None = None
-        self._stdout_buffer = ""
-        self._stderr = ""
-        self._worker_error = ""
-        self._last_result: dict | None = None
-        self._cancelled = False
-        self._job_file: Path | None = None
+        self.runner = WorkerRunner(self.data_dir, self)
+        self.runner.progress.connect(lambda percent, message: self.home_page.set_progress(percent, message))
+        self.runner.notice.connect(lambda message: self.home_page.set_progress(self.home_page.progress_bar.value(), message))
+        self.runner.finished.connect(self._on_worker_finished)
         self.setWindowTitle("LocalScribe — Private Whisper transcription")
         self.resize(1440, 900)
         self.setMinimumSize(1180, 760)
@@ -175,12 +171,53 @@ class MainWindow(QMainWindow):
         self.compare_page.back_requested.connect(self._show_current_transcript)
         self.compare_page.export_requested.connect(self.export_current_comparison)
         self.compare_page.choose_reference_requested.connect(self._choose_new_reference)
+        self.compare_page.rerun_requested.connect(lambda: self.compare_current())
         self.settings_page.settings_saved.connect(self.save_settings)
 
+    @property
+    def process(self) -> QProcess | None:
+        return self.runner.process
+
+    # ------------------------------------------------------- document state
+    def _resolve_unsaved_edits(self, action: str) -> bool:
+        """Save/Discard/Cancel before an action that would leave or bypass unsaved edits.
+
+        Returns True when it is safe to continue.
+        """
+        if not self.transcript_page.is_dirty():
+            return True
+        title = self.current_transcript.title if self.current_transcript else "this transcript"
+        answer = QMessageBox.question(
+            self, "Unsaved changes",
+            f"You have unsaved edits in “{title}”.\n\nSave them before {action}?",
+            QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Discard | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Save,
+        )
+        if answer == QMessageBox.StandardButton.Save:
+            return self.save_page_edits()
+        if answer == QMessageBox.StandardButton.Discard:
+            self.transcript_page.discard_changes()
+            return True
+        return False
+
+    def _comparison_state(self) -> str:
+        if not self.current_comparison or not self.current_transcript:
+            return "current"
+        if self.current_comparison.is_current_for(self.current_transcript):
+            return "current"
+        return "unverified" if self.current_comparison.transcript_revision is None else "outdated"
+
+    def _show_export_issues(self, issues: ExportIssues, what: str) -> None:
+        if issues:
+            QMessageBox.warning(self, f"{what} exported with changes", "\n\n".join(issues.messages()))
+
     def navigate(self, name: str) -> None:
+        if self.stack.currentWidget() is self.transcript_page and name != "transcript":
+            if not self._resolve_unsaved_edits("leaving the transcript"):
+                return
         if name == "compare":
             if self.current_comparison:
-                self.compare_page.set_comparison(self.current_comparison)
+                self.compare_page.set_comparison(self.current_comparison, self._comparison_state())
             elif self.current_transcript:
                 self.compare_current()
                 return
@@ -213,7 +250,7 @@ class MainWindow(QMainWindow):
         self.library_page.set_transcripts(transcripts)
 
     def start_transcription(self, job: dict) -> None:
-        if self.process and self.process.state() != QProcess.ProcessState.NotRunning:
+        if self.runner.is_active:
             QMessageBox.information(self, "Transcription in progress", "LocalScribe runs one transcription at a time to protect system resources.")
             return
         if not job.get("source_path"):
@@ -227,6 +264,17 @@ class MainWindow(QMainWindow):
         if reference and Path(reference).suffix.casefold() not in {".xlsx", ".xlsm", ".xltx", ".xltm"}:
             QMessageBox.warning(self, "Excel reference required", "The comparison reference must be an Excel workbook with Start, End and Text columns.")
             return
+        if reference:
+            # Fail before hours of transcription rather than after it.
+            try:
+                load_excel_segments(reference)
+            except Exception as error:
+                QMessageBox.warning(
+                    self, "Reference workbook cannot be read",
+                    f"“{Path(reference).name}” could not be used as a comparison reference:\n\n{error}\n\n"
+                    "Choose a different workbook, or remove the reference to transcribe without comparing.",
+                )
+                return
         try:
             parse_temperature_fallback(job.get("temperature_fallback", self.settings.temperature_fallback))
         except (ValueError, TypeError) as error:
@@ -275,99 +323,70 @@ class MainWindow(QMainWindow):
                 else:
                     return
         self.navigate("home")
+        if self.stack.currentWidget() is not self.home_page:
+            return  # The user chose to keep editing unsaved changes.
+        job.update({"data_dir": str(self.data_dir), "settings": asdict(self.settings)})
         self.home_page.set_running(True)
         self.home_page.set_progress(2, "Preparing full-duration local transcription…")
-        self._stderr = ""
-        self._worker_error = ""
-        self._stdout_buffer = ""
-        self._last_result = None
-        self._cancelled = False
-        jobs_dir = self.data_dir / "jobs"
-        jobs_dir.mkdir(parents=True, exist_ok=True)
-        self._job_file = jobs_dir / "current-job.json"
-        job.update({"data_dir": str(self.data_dir), "settings": asdict(self.settings)})
-        self._job_file.write_text(json.dumps(job, ensure_ascii=False, indent=2), encoding="utf-8")
-        process = QProcess(self)
-        self.process = process
-        # A pythonw-hosted GUI still needs a pipe-capable Python worker.
-        worker_python = Path(sys.executable).with_name("python.exe") if Path(sys.executable).name.casefold() == "pythonw.exe" else Path(sys.executable)
-        process.setProgram(str(worker_python if worker_python.exists() else sys.executable))
-        process.setArguments(["-m", "localscribe.worker", str(self._job_file)])
-        process.setWorkingDirectory(str(PROJECT_ROOT))
-        environment = QProcessEnvironment.systemEnvironment()
-        environment.insert("PYTHONUNBUFFERED", "1")
-        process.setProcessEnvironment(environment)
-        process.readyReadStandardOutput.connect(self._read_worker_output)
-        process.readyReadStandardError.connect(self._read_worker_error)
-        process.finished.connect(self._worker_finished)
-        process.start()
+        try:
+            self.runner.start(job)
+        except Exception as error:
+            self.home_page.set_running(False)
+            QMessageBox.critical(self, "Transcription could not start", str(error))
 
-    def _read_worker_output(self) -> None:
-        if not self.process:
-            return
-        self._stdout_buffer += bytes(self.process.readAllStandardOutput()).decode("utf-8", errors="replace")
-        while "\n" in self._stdout_buffer:
-            line, self._stdout_buffer = self._stdout_buffer.split("\n", 1)
-            if not line.startswith("LOCALSCRIBE_EVENT "):
-                continue
-            try:
-                event = json.loads(line[len("LOCALSCRIBE_EVENT "):])
-            except json.JSONDecodeError:
-                continue
-            kind = event.get("event")
-            if kind == "progress":
-                self.home_page.set_progress(int(event.get("percent", 0)), str(event.get("message", "Working…")))
-            elif kind == "notice":
-                self.home_page.set_progress(self.home_page.progress_bar.value(), str(event.get("message", "")))
-            elif kind == "error":
-                self._worker_error = str(event.get("message", "Transcription failed."))
-            elif kind == "result":
-                self._last_result = event
-
-    def _read_worker_error(self) -> None:
-        if self.process:
-            self._stderr = (self._stderr + bytes(self.process.readAllStandardError()).decode("utf-8", errors="replace"))[-16000:]
-
-    def _worker_finished(self, exit_code: int, exit_status: QProcess.ExitStatus) -> None:
-        self._read_worker_output()
-        self._read_worker_error()
+    def _on_worker_finished(self, outcome: WorkerOutcome) -> None:
         self.home_page.set_running(False)
-        if self._job_file and self._job_file.exists():
-            self._job_file.unlink()
-        if not self._cancelled and exit_code == 0 and self._last_result:
-            try:
-                transcript = Transcript.load(self._last_result["transcript_path"])
-                self.current_transcript = transcript
-                comparison_json = self._last_result.get("comparison_json_path", "")
-                self.current_comparison = ComparisonResult.load(comparison_json) if comparison_json else None
-                self.current_comparison_path = self._last_result.get("comparison_path", "")
-                self.transcript_page.set_transcript(transcript)
-                self.refresh_library()
-                self.navigate("transcript")
-                if not transcript.segments:
-                    QMessageBox.information(self, "No speech detected", "Whisper finished but did not detect speech. Try a different model or check the audio track.")
-            except Exception as error:
-                self._worker_error = f"The transcript was created, but the result could not be opened: {error}"
-                self._show_worker_error()
-        elif not self._cancelled:
-            self._show_worker_error()
-        if self.process:
-            self.process.deleteLater()
-            self.process = None
-
-    def _show_worker_error(self) -> None:
-        detail = self._worker_error or "The local transcription worker stopped unexpectedly."
-        if self._stderr.strip():
-            detail += "\n\n" + self._stderr.strip().splitlines()[-1]
-        QMessageBox.critical(self, "Transcription could not finish", detail)
+        if outcome.committed_transcript_path:
+            self.refresh_library()
+        if outcome.status == "cancelled":
+            return
+        if outcome.status == "failed" and not outcome.committed_transcript_path:
+            detail = outcome.error
+            if outcome.stderr_tail:
+                detail += "\n\n" + outcome.stderr_tail.splitlines()[-1]
+            QMessageBox.critical(self, "Transcription could not finish", detail)
+            return
+        # The transcript was committed, even if a later optional stage failed.
+        warnings = list(outcome.warnings)
+        if outcome.status == "failed":
+            warnings.insert(0, f"The transcript was saved, but a later step failed: {outcome.error}")
+        if self.transcript_page.is_dirty():
+            # Never replace a document that has unsaved edits.
+            QMessageBox.information(
+                self, "Transcription complete",
+                "The new transcript is saved in Recent files. Your unsaved edits are still open."
+                + ("\n\n" + "\n\n".join(warnings) if warnings else ""),
+            )
+            return
+        result = outcome.result or {}
+        try:
+            transcript = Transcript.load(outcome.committed_transcript_path)
+        except Exception as error:
+            QMessageBox.critical(self, "Transcript saved but not opened", f"The transcript was created but could not be opened: {error}")
+            return
+        self.current_transcript = transcript
+        comparison_json = result.get("comparison_json_path", "")
+        try:
+            self.current_comparison = ComparisonResult.load(comparison_json) if comparison_json else None
+        except Exception as error:
+            self.current_comparison = None
+            warnings.append(f"The comparison report could not be opened: {error}")
+        self.current_comparison_path = result.get("comparison_path", "")
+        self.transcript_page.set_transcript(transcript)
+        self.navigate("transcript")
+        if warnings:
+            QMessageBox.warning(self, "Transcription finished with warnings", "\n\n".join(warnings))
+        if not transcript.segments:
+            QMessageBox.information(self, "No speech detected", "Whisper finished but did not detect speech. Try a different model or check the audio track.")
 
     def cancel_transcription(self) -> None:
-        if self.process and self.process.state() != QProcess.ProcessState.NotRunning:
-            self._cancelled = True
-            self.home_page.progress_label.setText("Cancelling local job…")
-            self.process.kill()
+        if self.runner.is_active:
+            self.home_page.progress_label.setText("Cancelling local job… completed chunks stay saved for resuming.")
+            self.runner.cancel()
 
     def open_transcript(self, path: str) -> None:
+        if not self._resolve_unsaved_edits("opening another transcript"):
+            return
         try:
             transcript = Transcript.load(path)
         except Exception as error:
@@ -375,7 +394,10 @@ class MainWindow(QMainWindow):
             return
         self.current_transcript = transcript
         comparison_path = self.data_dir / "comparisons" / f"{Path(path).stem}_comparison.json"
-        self.current_comparison = ComparisonResult.load(comparison_path) if comparison_path.exists() else None
+        try:
+            self.current_comparison = ComparisonResult.load(comparison_path) if comparison_path.exists() else None
+        except (OSError, ValueError, KeyError, TypeError):
+            self.current_comparison = None
         self.current_comparison_path = str(self.data_dir / "exports" / f"{Path(path).stem}_comparison.xlsx") if self.current_comparison else ""
         self.transcript_page.set_transcript(transcript)
         self.navigate("transcript")
@@ -387,23 +409,50 @@ class MainWindow(QMainWindow):
         else:
             self.navigate("library")
 
-    def save_transcript_edits(self, segments: list) -> None:
-        if not self.current_transcript:
-            return
+    def save_page_edits(self) -> bool:
         try:
-            self.current_transcript.segments = segments
-            json_path = self.current_transcript.json_path or str(self.data_dir / "library" / f"{self.current_transcript.id}.json")
-            self.current_transcript.save(json_path)
-            excel_path = self.current_transcript.excel_path or str(self.data_dir / "exports" / f"{self.current_transcript.id}_transcript.xlsx")
-            export_transcript_xlsx(self.current_transcript, excel_path)
-            self.current_transcript.excel_path = excel_path
-            self.current_transcript.save(json_path)
-            self.transcript_page.mark_saved()
-            self.refresh_library()
+            segments = self.transcript_page.edited_segments()
+        except ValueError as error:
+            self.transcript_page.saved_label.setText("●  Unsaved changes")
+            QMessageBox.warning(self, "Check the transcript", str(error))
+            return False
+        return self.save_transcript_edits(segments)
+
+    def save_transcript_edits(self, segments: list) -> bool:
+        """Commit an edited cue list as a new transcript revision. Returns True on success."""
+        transcript = self.current_transcript
+        if not transcript:
+            return False
+        previous_segments, previous_revision = transcript.segments, transcript.revision
+        for index, segment in enumerate(segments, start=1):
+            segment.id = index
+        transcript.segments = list(segments)
+        transcript.revision += 1
+        json_path = transcript.json_path or str(self.data_dir / "library" / f"{transcript.id}.json")
+        try:
+            transcript.save(json_path)
         except Exception as error:
+            transcript.segments, transcript.revision = previous_segments, previous_revision
             QMessageBox.warning(self, "Could not save changes", str(error))
+            return False
+        # The JSON is the authoritative document; the workbook is a derived copy.
+        issues = ExportIssues()
+        excel_path = transcript.excel_path or str(self.data_dir / "exports" / f"{transcript.id}_transcript.xlsx")
+        try:
+            export_transcript_xlsx(transcript, excel_path, issues)
+            if transcript.excel_path != excel_path:
+                transcript.excel_path = excel_path
+                transcript.save(json_path)
+        except Exception as error:
+            QMessageBox.warning(self, "Changes saved; Excel not updated", f"Your changes are saved, but the Excel file could not be updated:\n\n{error}")
+        self.transcript_page.set_transcript(transcript, keep_view=True)
+        self._show_export_issues(issues, "Excel transcript")
+        self.refresh_library()
+        return True
 
     def export_current_transcript(self, extension: str) -> None:
+        if not self._resolve_unsaved_edits("exporting"):
+            return
         transcript = self.current_transcript
         if not transcript:
             return
@@ -412,9 +461,10 @@ class MainWindow(QMainWindow):
         path, _ = QFileDialog.getSaveFileName(self, f"Export {extension.upper()}", str(default), filters[extension])
         if not path:
             return
+        issues = ExportIssues()
         try:
             if extension == "xlsx":
-                export_transcript_xlsx(transcript, path)
+                export_transcript_xlsx(transcript, path, issues)
                 transcript.excel_path = path
                 if transcript.json_path:
                     transcript.save(transcript.json_path)
@@ -425,10 +475,13 @@ class MainWindow(QMainWindow):
             elif extension == "json":
                 Path(path).write_text(json.dumps(transcript.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
             self.transcript_page.saved_label.setText(f"●  Exported {extension.upper()}")
+            self._show_export_issues(issues, "Excel transcript")
         except Exception as error:
             QMessageBox.warning(self, "Export failed", str(error))
 
     def compare_current(self, force_choose: bool = False) -> None:
+        if not self._resolve_unsaved_edits("comparing"):
+            return
         if not self.current_transcript:
             return
         reference_path = "" if force_choose else self.current_transcript.reference_path
@@ -436,6 +489,8 @@ class MainWindow(QMainWindow):
             reference_path, _ = QFileDialog.getOpenFileName(self, "Choose reference Excel workbook", "", "Excel workbooks (*.xlsx *.xlsm *.xltx *.xltm)")
             if not reference_path:
                 return
+        issues = ExportIssues()
+        export_error = ""
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
             reference = load_excel_segments(reference_path)
@@ -448,13 +503,20 @@ class MainWindow(QMainWindow):
             json_path = self.data_dir / "comparisons" / f"{basename}_comparison.json"
             comparison.save(json_path)
             self.current_comparison_path = str(self.data_dir / "exports" / f"{basename}_comparison.xlsx")
-            export_comparison_xlsx(comparison, self.current_comparison_path)
-            self.compare_page.set_comparison(comparison)
-            self.navigate("compare")
+            try:
+                export_comparison_xlsx(comparison, self.current_comparison_path, issues)
+            except Exception as error:
+                export_error = str(error)
         except Exception as error:
             QMessageBox.warning(self, "Comparison failed", str(error))
+            return
         finally:
             QApplication.restoreOverrideCursor()
+        self.compare_page.set_comparison(comparison, self._comparison_state())
+        self.navigate("compare")
+        if export_error:
+            QMessageBox.warning(self, "Comparison workbook not updated", f"The comparison is shown, but its Excel report could not be written:\n\n{export_error}")
+        self._show_export_issues(issues, "Comparison report")
 
     def _choose_new_reference(self) -> None:
         self.compare_current(force_choose=True)
@@ -462,11 +524,25 @@ class MainWindow(QMainWindow):
     def export_current_comparison(self) -> None:
         if not self.current_comparison:
             return
+        if self._comparison_state() == "outdated":
+            answer = QMessageBox.question(
+                self, "Comparison is out of date",
+                "This comparison was made before your latest transcript edits. Re-run it now before exporting?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Yes,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+            self.compare_current()
+            if self._comparison_state() == "outdated":
+                return
         default = self.current_comparison_path or str(self.data_dir / "exports" / "comparison.xlsx")
         path, _ = QFileDialog.getSaveFileName(self, "Export comparison report", default, "Excel workbook (*.xlsx)")
         if path:
+            issues = ExportIssues()
             try:
-                export_comparison_xlsx(self.current_comparison, path)
+                export_comparison_xlsx(self.current_comparison, path, issues)
+                self._show_export_issues(issues, "Comparison report")
             except Exception as error:
                 QMessageBox.warning(self, "Export failed", str(error))
 
@@ -500,6 +576,8 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "Source media unavailable", "The original source media is not available at its recorded location.")
 
     def load_demo(self) -> None:
+        if not self._resolve_unsaved_edits("opening the demo"):
+            return
         from .demo import create_demo
         transcript, comparison, comparison_path = create_demo(self.data_dir)
         self.current_transcript = transcript
@@ -511,14 +589,13 @@ class MainWindow(QMainWindow):
         self.navigate("transcript")
 
     def closeEvent(self, event: QCloseEvent) -> None:
-        if self.process and self.process.state() != QProcess.ProcessState.NotRunning:
-            answer = QMessageBox.question(self, "Transcription in progress", "Cancel the running transcription and close LocalScribe?")
-            if answer == QMessageBox.StandardButton.Yes:
-                self._cancelled = True
-                self.process.kill()
-                self.process.waitForFinished(3000)
-                event.accept()
-            else:
+        if not self._resolve_unsaved_edits("closing LocalScribe"):
+            event.ignore()
+            return
+        if self.runner.is_active:
+            answer = QMessageBox.question(self, "Transcription in progress", "Cancel the running transcription and close LocalScribe?\n\nCompleted chunks stay saved for resuming.")
+            if answer != QMessageBox.StandardButton.Yes:
                 event.ignore()
-        else:
-            event.accept()
+                return
+            self.runner.shutdown()
+        event.accept()

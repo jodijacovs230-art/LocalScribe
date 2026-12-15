@@ -12,7 +12,7 @@ LocalScribe is a private Windows desktop transcription app built with **Python, 
 - Searchable/editable transcript with precise start/end timecodes.
 - Optional local speaker attribution with numbered labels and conservative unknown handling.
 - Excel, SRT, WebVTT, TXT, and JSON export.
-- Excel reference comparison with text similarity, word error rate, missing/extra cues, and timing deltas.
+- Excel reference comparison with cue text match, standard word error rate, missing/extra cues, and timing deltas.
 - Light/dark themes, CUDA auto-detection with CPU fallback, and configurable workload guardrails.
 
 ## Install on Windows
@@ -50,7 +50,16 @@ Open a new terminal afterward so `ffmpeg` and `ffprobe` are on `PATH`.
    powershell -ExecutionPolicy Bypass -File .\setup_localscribe.ps1
    ```
 
-   Setup creates `.venv`, installs LocalScribe and its pinned dependencies, and runs `pip check`.
+   Setup creates `.venv`, installs a tested PyTorch build plus the locked dependencies in `requirements-lock.txt`, runs `pip check`, and smoke-tests the inference stack. Your global Python is not changed; delete `.venv` to roll back.
+
+   PyTorch selection (`-Device auto` by default):
+
+   | Hardware | Build installed |
+   |---|---|
+   | NVIDIA GPU, compute capability 5.0–9.0 (e.g. GTX 10xx, RTX 20/30/40) | `torch 2.14.1+cu126` (needs NVIDIA driver 525+) |
+   | No NVIDIA GPU, or anything else | `torch 2.14.1+cpu` |
+
+   Force a choice with `-Device cuda` or `-Device cpu`. PyTorch 2.14 is the last release with prebuilt kernels for Maxwell/Pascal/Volta GPUs; newer CUDA 13 builds start at Turing (sm_75) and need driver 580+. Earlier LocalScribe versions pinned `torch 2.5.1`, which is affected by [CVE-2025-32434](https://github.com/pytorch/pytorch/security/advisories/GHSA-53q9-r3pm-6pq6).
 
 3. Start the app:
 
@@ -62,9 +71,13 @@ Open a new terminal afterward so `ffmpeg` and `ffprobe` are on `PATH`.
 
 ```powershell
 python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install .
+.\.venv\Scripts\python.exe -m pip install torch==2.14.1+cu126 torchaudio==2.11.0+cu126 --index-url https://download.pytorch.org/whl/cu126
+.\.venv\Scripts\python.exe -m pip install -r requirements-lock.txt
+.\.venv\Scripts\python.exe -m pip install --no-deps .
 .\run_localscribe.cmd
 ```
+
+Use `cpu` instead of `cu126` (in both the versions and the index URL) on machines without a supported NVIDIA GPU.
 
 The launcher automatically uses `.venv` when present. You can also run `localscribe` from the virtual environment or use `python -m localscribe` from the source folder.
 
@@ -92,9 +105,16 @@ The demo generates local sample Excel/JSON files and does not download a Whisper
 4. Open **Accuracy & speaker identification** to tune beam search, fallback temperatures, context, word timestamps, quality thresholds, and local speaker attribution.
 5. **Reset to defaults** restores every transcription option without clearing the selected media/reference files.
 6. Click **Transcribe**. FFmpeg extracts temporary 16 kHz mono audio chunks; Whisper runs in an isolated local process until the complete file has been processed.
-7. Review the completed cue table. Search, edit timestamps, character names, and text, then click **Save changes**.
+7. Review the completed cue table. Search, edit timestamps, character names, and text, then click **Save changes**. Remove cues with **Delete cue**; a cue with empty text is not saved (it is never silently deleted).
 8. Export **XLSX**, **SRT**, **VTT**, **TXT**, or **JSON**. XLSX export also happens automatically after every successful job.
 9. Open **Compare with Excel** to generate the side-by-side comparison workbook.
+
+### Editing safety
+
+- The saved JSON transcript is the single authoritative document. Each cue has a stable ID, so deleting or reordering cues never shifts speaker or other metadata onto a neighboring cue.
+- If you have unsaved edits, LocalScribe asks **Save / Discard / Cancel** before leaving the transcript, opening another one, exporting, comparing, or closing. Exports therefore always contain what you see.
+- Every save creates a new transcript revision. A comparison made before your latest edits is marked **out of date** with a **Re-run comparison** button, and is re-run before being exported.
+- A finished transcription never replaces a transcript that has unsaved edits; it is added to Recent files instead.
 
 ## Full-duration and large-video processing
 
@@ -103,6 +123,10 @@ The demo generates local sample Excel/JSON files and does not download a Whisper
 - One-second extraction overlap protects speech at chunk boundaries. Overlapping/partial cues are merged after transcription.
 - Progress displays processed duration, total duration, current chunk, and saved cue count.
 - Every completed chunk is checkpointed. Starting the same source with the same accuracy/speaker options offers **Resume** or **Start over**.
+- Once recognition finishes, the transcript JSON is committed first. Excel export and the optional reference comparison run afterwards; if either fails (for example a locked workbook or an unreadable reference), you still get the transcript plus a warning, and comparison can be retried from **Compare with Excel**. An unreadable reference workbook is rejected before transcription starts.
+- Retrying an interrupted finalization reuses the same transcript identity, so it never creates duplicate library entries.
+- **Cancel** asks the worker to stop at the next safe point and force-stops it after 1.5 seconds. On Windows the worker and its child processes (FFmpeg) run in a Job Object, so cancelling or closing LocalScribe also stops them. Temporary chunk audio lives in a per-job folder under `data/jobs/` that is always removed; folders left by a crash are cleaned up at the next start.
+- Only one LocalScribe window can use a data folder at a time.
 - Only one chunk is extracted at a time. Long videos require proportionate processing time and should remain powered on until completion.
 
 ## Excel output
@@ -117,17 +141,22 @@ Speaker labels follow **order of appearance**, from **Speaker 1** through at mos
 
 The **Details** sheet records source, model, language, creation date, speaker count, and speaker engine/policy. Comparison workbooks contain:
 
-- **Summary:** text match, word error rate, matched/missing/extra cues, and average timing delta.
-- **Comparison:** color-coded status, text similarity, timing delta, and side-by-side transcript/reference cues with character names.
+- **Summary:** cue text match, word error rate, matched/missing/extra cues, and average timing delta.
+- **Comparison:** color-coded status, cue text match, timing delta, and side-by-side transcript/reference cues with character names.
 
-Small comparisons use global monotonic alignment; large comparisons use a banded aligner to avoid quadratic processing. Word error rate can exceed 100% when many extra words are present.
+**Word error rate** is standard WER: word-level edit distance (substitutions + insertions + deletions) between *all* transcript words and *all* reference words in time order, divided by the number of reference words. It does not depend on how the text is split into cues, so `hello` + `world` versus `hello world` is 0%. It can exceed 100% when many extra words are present; with an empty reference it is 0% if the transcript is also empty and 100% otherwise. It is computed exactly with a bit-parallel algorithm, so episode-length files stay fast.
+
+**Cue text match** is the average per-cue similarity after aligning cues, so it *does* reflect cue splitting and alignment. Small comparisons use global monotonic alignment; large comparisons use a candidate-window aligner to avoid quadratic processing.
+
+All text is written to Excel as literal text, so dialogue beginning with `=`, `+`, `-`, or `@` is never interpreted as a formula. Characters Excel cannot store (such as vertical tabs) are replaced with `�`, and cells over Excel's 32,767-character limit are visibly marked as truncated. LocalScribe warns you whenever either happens; the JSON transcript always keeps the original text. If the target workbook is open in Excel, you get a clear "close it and try again" message and nothing is lost.
 
 ## Settings and system protection
 
 - **Light** and **Dark** themes.
 - Default model/language and optional CUDA GPU acceleration with CPU fallback.
 - Accuracy, speaker-identification, theme, and workload preferences are saved locally.
-- One transcription job at a time; cancellation terminates the worker process.
+- One transcription job at a time; cancellation stops the worker and its child processes.
+- If CUDA is enabled but the installed PyTorch build has no kernels for your GPU, LocalScribe uses the CPU and tells you why.
 - **Relaxed:** up to 8 CPU threads, all models, 85% memory guideline.
 - **Balanced:** up to 4 CPU threads, up to Medium, 75% memory guideline.
 - **Strict:** up to 2 CPU threads, up to Small, 55% memory guideline.
@@ -144,10 +173,16 @@ Source checkouts use the portable `data/` folder. An installed package uses `%LO
 - `exports/` — automatic Excel transcripts and comparison reports.
 - `comparisons/` — reopenable comparison results.
 - `checkpoints/` — resumable completed chunks for interrupted jobs.
+- `jobs/` — temporary per-job folders (job file and chunk audio); removed automatically.
 - `models/` — Whisper and local speaker-encoder model cache.
+- `localscribe.lock` — prevents two LocalScribe windows from using the same data folder.
 - `settings.json` — theme, engine, accuracy, speaker, and guardrail preferences.
 
 Set `LOCALSCRIBE_DATA_DIR` or pass `--data-dir` to use another location. The repository excludes `data/`, cached models, exports, settings, previews, and user-supplied Excel reference workbooks.
+
+### Model provenance
+
+Whisper checkpoints are verified by the `openai-whisper` package's built-in SHA-256 check. The speaker encoder is pinned to Hugging Face commit `0f99f2d` of `speechbrain/spkrec-ecapa-voxceleb`, and every file is verified against a SHA-256 manifest in `localscribe/speakers.py` **before** anything is loaded (`hyperparams.yaml` is HyperPyYAML, which instantiates Python objects; the checkpoints go through `torch.load`). Verified local files load fully offline. Missing or mismatched files are downloaded from the pinned commit and verified before replacing anything; a file that fails verification is never loaded, and transcription continues with blank Character name cells. An empty local `custom.py` stops SpeechBrain from fetching an optional remote Python module.
 
 ## Development and verification
 
@@ -157,7 +192,9 @@ Set `LOCALSCRIBE_DATA_DIR` or pass `--data-dir` to use another location. The rep
 .\.venv\Scripts\python.exe -m build
 ```
 
-The suite covers timestamps, JSON round trips, Excel/subtitle/text output, comparison and alignment, character-name import/export, accuracy/reset behavior, speaker limits and uncertainty, resource settings, UI editing/themes, 100-hour chunk planning, checkpoint restoration, and speaker-aware boundary merging.
+The suite covers timestamps, JSON round trips, Excel/subtitle/text output, comparison and alignment, character-name import/export, accuracy/reset behavior, speaker limits and uncertainty, resource settings, UI editing/themes, 100-hour chunk planning, checkpoint restoration, and speaker-aware boundary merging. `tests/test_release_a_outputs.py` and `tests/test_release_a_workflow.py` cover edit/export consistency, delete-and-save-twice, stale comparisons, split-invariant WER against a reference implementation, literal and loss-aware Excel cells, locked workbooks, speaker-model verification, worker start failure, cooperative and forced cancellation of the whole process tree on Windows, partial success after a bad reference, and idempotent finalization.
+
+After changing `torch`, `torchaudio`, `speechbrain`, or `openai-whisper`, re-run these smoke tests in the new environment before updating `requirements-lock.txt`: `torch.cuda.get_arch_list()` contains your GPU's `sm_XY`; Whisper loads a cached model and transcribes a short WAV on both CUDA and CPU; `LocalSpeakerEncoder` loads with networking disabled; and the full pytest suite passes.
 
 An optional extended test uses a local `examples/Askin_Gucu_Ep01.xlsx`; it is skipped when that private reference workbook is absent. See `examples/README.md`.
 

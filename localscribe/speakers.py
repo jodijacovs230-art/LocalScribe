@@ -7,13 +7,33 @@ created in order of appearance and uncertain cues deliberately remain unlabeled.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from hashlib import sha256
 from pathlib import Path
 import math
+import shutil
+import tempfile
 import wave
 
 import numpy as np
 
 from .models import Segment
+
+# Model provenance: a pinned Hugging Face commit plus the SHA-256 of every file that
+# is loaded. hyperparams.yaml is HyperPyYAML (it instantiates Python objects) and the
+# .ckpt files go through torch.load, so nothing is loaded unless it matches exactly.
+SPEAKER_MODEL_SOURCE = "speechbrain/spkrec-ecapa-voxceleb"
+SPEAKER_MODEL_REVISION = "0f99f2d0ebe89ac095bcc5903c4dd8f72b367286"
+# local file name -> (file name at the pinned revision, expected SHA-256)
+SPEAKER_MODEL_FILES = {
+    "hyperparams.yaml": ("hyperparams.yaml", "6f78854fa04ba59e761437b76a2575d3aba5e5016de3e9b69f0c9a5077fb1a41"),
+    "embedding_model.ckpt": ("embedding_model.ckpt", "0575cb64845e6b9a10db9bcb74d5ac32b326b8dc90352671d345e2ee3d0126a2"),
+    "mean_var_norm_emb.ckpt": ("mean_var_norm_emb.ckpt", "cd70225b05b37be64fc5a95e24395d804231d43f74b2e1e5a513db7b69b34c33"),
+    "classifier.ckpt": ("classifier.ckpt", "fd9e3634fe68bd0a427c95e354c0c677374f62b3f434e45b78599950d860d535"),
+    "label_encoder.ckpt": ("label_encoder.txt", "e13c3a167bb4112685670ee896d20e2b565af16b3a4ceeaa8689fa4d22adb8b9"),
+}
+# SpeechBrain always looks for an optional repository `custom.py` and puts its folder
+# on sys.path. A local empty file keeps loading offline and prevents remote code.
+EMPTY_CUSTOM_MODULE = "custom.py"
 
 MAX_SPEAKERS = 20
 MAX_EMBEDDING_SECONDS = 12.0
@@ -130,18 +150,72 @@ def _speaker_audio(audio: np.ndarray, sample_rate: int) -> np.ndarray:
     return np.concatenate([audio[start:start + window] for start in starts])
 
 
+class SpeakerModelIntegrityError(RuntimeError):
+    """A speaker-model file does not match the pinned, expected content."""
+
+
+def file_sha256(path: Path) -> str:
+    digest = sha256()
+    with open(path, "rb") as handle:
+        for block in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _download_pinned(remote_name: str, destination_dir: Path) -> Path:
+    from huggingface_hub import hf_hub_download
+
+    return Path(hf_hub_download(
+        SPEAKER_MODEL_SOURCE, remote_name, revision=SPEAKER_MODEL_REVISION, local_dir=str(destination_dir),
+    ))
+
+
+def ensure_verified_speaker_model(model_dir: str | Path, download=_download_pinned) -> Path:
+    """Make `model_dir` contain exactly the pinned model files, verified by SHA-256.
+
+    Valid local files are used offline. Missing or mismatched files are fetched from
+    the pinned revision and verified before replacing anything.
+    """
+    model_dir = Path(model_dir)
+    model_dir.mkdir(parents=True, exist_ok=True)
+    for local_name, (remote_name, expected) in SPEAKER_MODEL_FILES.items():
+        target = model_dir / local_name
+        if target.is_file() and not target.is_symlink() and file_sha256(target) == expected:
+            continue
+        with tempfile.TemporaryDirectory(prefix=".verify-", dir=model_dir) as staging:
+            downloaded = download(remote_name, Path(staging))
+            actual = file_sha256(downloaded)
+            if actual != expected:
+                raise SpeakerModelIntegrityError(
+                    f"Speaker model file {remote_name} failed verification "
+                    f"(expected SHA-256 {expected[:12]}…, got {actual[:12]}…). It was not loaded."
+                )
+            temporary = target.with_name(target.name + ".tmp")
+            shutil.copyfile(downloaded, temporary)
+            if target.is_symlink():
+                target.unlink()
+            temporary.replace(target)
+    custom = model_dir / EMPTY_CUSTOM_MODULE
+    if not custom.is_file() or custom.stat().st_size:
+        custom.write_bytes(b"")
+    return model_dir
+
+
 class LocalSpeakerEncoder:
-    """SpeechBrain ECAPA-TDNN encoder; downloaded once, then used locally."""
+    """SpeechBrain ECAPA-TDNN encoder; downloaded once from a pinned revision, verified, then used locally."""
 
     def __init__(self, model_dir: str | Path) -> None:
+        model_dir = ensure_verified_speaker_model(model_dir)
         import torch
         from speechbrain.inference.speaker import EncoderClassifier
         from speechbrain.utils.fetching import LocalStrategy
 
         self.torch = torch
+        # Every file is already present and verified in model_dir, so SpeechBrain
+        # loads them locally without contacting the Hub.
         self.model = EncoderClassifier.from_hparams(
-            source="speechbrain/spkrec-ecapa-voxceleb",
-            savedir=str(Path(model_dir)),
+            source=SPEAKER_MODEL_SOURCE,
+            savedir=str(model_dir),
             run_opts={"device": "cpu"},
             local_strategy=LocalStrategy.COPY,
         )

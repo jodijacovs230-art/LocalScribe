@@ -92,6 +92,7 @@ def save_checkpoint(
     next_chunk: int, segments: list[Segment], detected_language: str,
     chunk_seconds: float = CHUNK_SECONDS,
     speaker_state: dict[str, Any] | None = None,
+    transcript_id: str = "",
 ) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
@@ -106,6 +107,9 @@ def save_checkpoint(
     }
     if speaker_state is not None:
         payload["speaker_state"] = speaker_state
+    if transcript_id:
+        # Lets a retried finalization reuse the same output identity.
+        payload["transcript_id"] = transcript_id
     temporary = path.with_suffix(".tmp")
     temporary.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
     temporary.replace(path)

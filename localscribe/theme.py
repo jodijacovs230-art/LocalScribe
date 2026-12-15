@@ -5,12 +5,14 @@ LIGHT = {
     "MUTED": "#667085", "BORDER": "#E1E7EF", "PRIMARY": "#1478F2", "HOVER": "#0D63D8",
     "TOPBAR": "#1478F2", "TOPTEXT": "#FFFFFF", "SELECTED": "#EAF2FF", "SUCCESS": "#16855B",
     "SUCCESS_BG": "#E8F7F0", "DANGER": "#C43D4B", "SHADOW": "#D8E0EA", "INPUT": "#FFFFFF",
+    "WARNING": "#8A4B00", "WARNING_BG": "#FFF3DC",
 }
 DARK = {
     "BG": "#10151C", "SURFACE": "#19212B", "ALT": "#202A36", "TEXT": "#EDF2F7",
     "MUTED": "#9BA8B8", "BORDER": "#2C3745", "PRIMARY": "#4C9AFF", "HOVER": "#78B4FF",
     "TOPBAR": "#141D28", "TOPTEXT": "#F4F7FB", "SELECTED": "#203B58", "SUCCESS": "#64D7A5",
     "SUCCESS_BG": "#193B32", "DANGER": "#FF8994", "SHADOW": "#0C1117", "INPUT": "#151D26",
+    "WARNING": "#FFC978", "WARNING_BG": "#3A2C12",
 }
 
 TEMPLATE = r"""
@@ -32,6 +34,7 @@ QLabel#SectionTitle { font-size: 16px; font-weight: 650; }
 QLabel#CardTitle { font-size: 15px; font-weight: 650; }
 QLabel#Metric { font-size: 25px; font-weight: 700; color: @PRIMARY@; }
 QLabel#Pill { background: @SUCCESS_BG@; color: @SUCCESS@; border-radius: 9px; padding: 4px 9px; font-size: 11px; font-weight: 600; }
+QLabel#WarningPill { background: @WARNING_BG@; color: @WARNING@; border-radius: 9px; padding: 8px 12px; font-weight: 600; }
 QLabel#BluePill { background: @SELECTED@; color: @PRIMARY@; border-radius: 9px; padding: 4px 9px; font-size: 11px; font-weight: 600; }
 QLabel#DropIcon { color: @PRIMARY@; font-size: 25px; font-weight: 700; }
 QPushButton { background: @SURFACE@; border: 1px solid @BORDER@; border-radius: 7px; padding: 8px 13px; font-weight: 550; }

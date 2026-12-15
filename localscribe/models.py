@@ -8,6 +8,13 @@ from typing import Any
 from uuid import uuid4
 import json
 
+TRANSCRIPT_SCHEMA = 2
+
+
+def new_cue_uid() -> str:
+    """Stable cue identity that survives renumbering, deletion, and reordering."""
+    return uuid4().hex[:12]
+
 
 def format_timecode(seconds: float | int | None, decimal: str = ",") -> str:
     """Return a subtitle-style HH:MM:SS,mmm timestamp."""
@@ -61,6 +68,8 @@ class Segment:
     speaker: str = ""
     confidence: float | None = None
     speaker_confidence: float | None = None
+    # `id` is the display number (renumbered on save); `uid` is the stable identity.
+    uid: str = field(default_factory=new_cue_uid)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any], index: int = 0) -> "Segment":
@@ -72,6 +81,7 @@ class Segment:
             speaker=str(data.get("speaker", "")),
             confidence=data.get("confidence"),
             speaker_confidence=data.get("speaker_confidence"),
+            uid=str(data.get("uid") or new_cue_uid()),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -92,6 +102,8 @@ class Transcript:
     id: str = field(default_factory=lambda: uuid4().hex[:12])
     json_path: str = ""
     excel_path: str = ""
+    # Incremented on every committed edit; derived reports record the revision they used.
+    revision: int = 0
 
     @property
     def text(self) -> str:
@@ -106,8 +118,9 @@ class Transcript:
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "schema_version": 1,
+            "schema_version": TRANSCRIPT_SCHEMA,
             "id": self.id,
+            "revision": self.revision,
             "title": self.title,
             "source_path": self.source_path,
             "reference_path": self.reference_path,
@@ -148,4 +161,5 @@ class Transcript:
             segments=segments,
             json_path=str(source),
             excel_path=str(data.get("excel_path", "")),
+            revision=int(data.get("revision", 0) or 0),
         )

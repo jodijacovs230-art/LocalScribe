@@ -6,11 +6,12 @@ import argparse
 import os
 import sys
 
-from PySide6.QtCore import QTimer
+from PySide6.QtCore import QLockFile, QTimer
 from PySide6.QtGui import QFont
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QMessageBox
 
 from .main_window import MainWindow, PROJECT_ROOT
+from .runner import sweep_abandoned_jobs
 from .theme import stylesheet
 
 
@@ -39,6 +40,17 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def acquire_data_dir_lock(data_dir: Path) -> QLockFile | None:
+    """One LocalScribe instance per data folder, so jobs/checkpoints/saves never race.
+
+    A lock left by a crashed instance is detected as stale (dead PID) and reclaimed.
+    """
+    data_dir.mkdir(parents=True, exist_ok=True)
+    lock = QLockFile(str(data_dir / "localscribe.lock"))
+    lock.setStaleLockTime(0)
+    return lock if lock.tryLock(200) else None
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     app = QApplication(sys.argv[:1])
@@ -46,7 +58,18 @@ def main(argv: list[str] | None = None) -> int:
     app.setOrganizationName("LocalScribe")
     app.setStyle("Fusion")
     app.setFont(QFont("Segoe UI", 10))
-    window = MainWindow(args.data_dir.resolve())
+    data_dir = args.data_dir.resolve()
+    lock = acquire_data_dir_lock(data_dir)
+    if lock is None:
+        QMessageBox.warning(
+            None, "LocalScribe is already running",
+            f"Another LocalScribe window is already using this data folder:\n\n{data_dir}\n\n"
+            "Switch to that window, or close it first.",
+        )
+        return 1
+    # Safe only while holding the lock: no other instance can own these jobs.
+    sweep_abandoned_jobs(data_dir)
+    window = MainWindow(data_dir)
     if args.theme:
         window.settings.theme = args.theme
         window.settings_page.set_settings(window.settings)
@@ -72,7 +95,10 @@ def main(argv: list[str] | None = None) -> int:
         QTimer.singleShot(2200, capture)
     if args.quit_after:
         QTimer.singleShot(args.quit_after, window.close)
-    return app.exec()
+    try:
+        return app.exec()
+    finally:
+        lock.unlock()
 
 
 if __name__ == "__main__":

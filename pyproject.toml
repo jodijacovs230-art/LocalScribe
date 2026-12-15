@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "localscribe"
+version = "1.1.0"
+description = "Private local Whisper transcription with Excel export and comparison"
+readme = "README.md"
+requires-python = ">=3.10,<3.13"
+dependencies = [
+  "PySide6-Essentials>=6.8,<7",
+  "openpyxl>=3.1,<4",
+  "openai-whisper==20250625",
+  "numpy>=1.26,<3",
+  "torch==2.5.1",
+  "torchaudio==2.5.1",
+  "speechbrain==1.0.3",
+  "huggingface_hub>=0.24,<1",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8,<10", "build>=1,<2"]
+
+[project.urls]
+Homepage = "https://github.com/jodijacovs230-art/LocalScribe"
+Repository = "https://github.com/jodijacovs230-art/LocalScribe"
+
+[project.scripts]
+localscribe = "localscribe.app:main"
+
+[tool.setuptools.packages.find]
+include = ["localscribe*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

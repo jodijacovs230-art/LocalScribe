@@ -1,0 +1,6 @@
+include README.md
+include requirements.txt
+include run_localscribe.cmd
+include *.ps1
+recursive-include tests *.py
+recursive-include examples README.md

@@ -1,0 +1,8 @@
+PySide6-Essentials>=6.8,<7
+openpyxl>=3.1,<4
+openai-whisper==20250625
+numpy>=1.26,<3
+torch==2.5.1
+torchaudio==2.5.1
+speechbrain==1.0.3
+huggingface_hub>=0.24,<1

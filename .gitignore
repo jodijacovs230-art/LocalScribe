@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+data/
+preview/
+*.spec
+build/
+dist/
+*.egg-info/
+*.whl
+~$*
+
+# User-supplied reference workbooks may contain private/copyrighted subtitles.
+examples/*.xls*

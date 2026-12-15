@@ -368,6 +368,7 @@ class TranscriptPage(ScrollPage):
         super().__init__()
         self.transcript: Transcript | None = None
         self._loading = False
+        self._dirty = False
         back_row = QHBoxLayout()
         back = QPushButton("←  Recent files")
         back.setObjectName("LinkButton")
@@ -402,6 +403,10 @@ class TranscriptPage(ScrollPage):
         self.timestamps_check.setChecked(True)
         self.timestamps_check.toggled.connect(self._toggle_timestamps)
         toolbar.addWidget(self.timestamps_check)
+        self.delete_button = QPushButton("Delete cue")
+        self.delete_button.setToolTip("Remove the selected cue(s). Takes effect when you save.")
+        self.delete_button.clicked.connect(self.delete_selected_cues)
+        toolbar.addWidget(self.delete_button)
         self.save_button = QPushButton("Save changes")
         self.save_button.clicked.connect(self._save)
         self.save_button.setEnabled(False)
@@ -425,7 +430,7 @@ class TranscriptPage(ScrollPage):
         self.table.setMinimumHeight(490)
         self.table.itemChanged.connect(self._changed)
         transcript_layout.addWidget(self.table)
-        hint = QLabel("Edit timestamps, Character name, or text. Blank Character name means uncertain. Changes are included in the next Excel export.")
+        hint = QLabel("Edit timestamps, Character name, or text. Blank Character name means uncertain. Use Delete cue to remove a cue. Save changes to update the transcript and its Excel file; you will be asked before unsaved edits are left behind.")
         hint.setObjectName("Muted")
         hint.setContentsMargins(18, 4, 18, 12)
         hint.setWordWrap(True)
@@ -478,7 +483,8 @@ class TranscriptPage(ScrollPage):
         self.layout.addLayout(body)
         self.layout.addStretch()
 
-    def set_transcript(self, transcript: Transcript) -> None:
+    def set_transcript(self, transcript: Transcript, keep_view: bool = False) -> None:
+        search = self.search_edit.text() if keep_view else ""
         self.transcript = transcript
         self._loading = True
         self.title_label.setText(transcript.title)
@@ -491,6 +497,8 @@ class TranscriptPage(ScrollPage):
         for row, segment in enumerate(transcript.segments):
             number = read_only_item(str(row + 1))
             number.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            # Rows are bound to the stable cue identity, never to the row index.
+            number.setData(Qt.ItemDataRole.UserRole, segment.uid)
             self.table.setItem(row, 0, number)
             self.table.setItem(row, 1, QTableWidgetItem(format_timecode(segment.start)))
             self.table.setItem(row, 2, QTableWidgetItem(format_timecode(segment.end)))
@@ -498,9 +506,14 @@ class TranscriptPage(ScrollPage):
             self.table.setItem(row, 4, QTableWidgetItem(segment.text))
             self.table.setRowHeight(row, wrapped_row_height(self.table, [(4, segment.text)]))
         self._loading = False
+        self._dirty = False
         self.save_button.setEnabled(False)
         self.saved_label.setText("●  Saved locally")
-        self.search_edit.clear()
+        if keep_view and search:
+            self.search_edit.setText(search)
+            self._filter(search)
+        else:
+            self.search_edit.clear()
 
     def _filter(self, text: str) -> None:
         query = text.casefold().strip()
@@ -516,25 +529,63 @@ class TranscriptPage(ScrollPage):
 
     def _changed(self, item: QTableWidgetItem) -> None:
         if not self._loading:
-            self.save_button.setEnabled(True)
-            self.saved_label.setText("●  Unsaved changes")
+            self._mark_dirty()
+
+    def _mark_dirty(self) -> None:
+        self._dirty = True
+        self.save_button.setEnabled(True)
+        self.saved_label.setText("●  Unsaved changes")
+
+    def is_dirty(self) -> bool:
+        return self._dirty
+
+    def discard_changes(self) -> None:
+        if self.transcript:
+            self.set_transcript(self.transcript, keep_view=True)
+
+    def delete_selected_cues(self) -> int:
+        rows = sorted({index.row() for index in self.table.selectedIndexes()}, reverse=True)
+        if not rows and self.table.currentRow() >= 0:
+            rows = [self.table.currentRow()]
+        for row in rows:
+            self.table.removeRow(row)
+        if rows:
+            self._loading = True
+            for row in range(self.table.rowCount()):
+                item = self.table.item(row, 0)
+                if item:
+                    item.setText(str(row + 1))
+            self._loading = False
+            self._mark_dirty()
+        return len(rows)
 
     def edited_segments(self) -> list[Segment]:
+        """Build the edited document from the table, matching rows by stable cue uid."""
+        originals = {segment.uid: segment for segment in (self.transcript.segments if self.transcript else [])}
         segments = []
         for row in range(self.table.rowCount()):
-            start = parse_timecode(self.table.item(row, 1).text())
-            end = parse_timecode(self.table.item(row, 2).text())
+            label = f"Cue {row + 1}"
+            try:
+                start = parse_timecode(self.table.item(row, 1).text())
+                end = parse_timecode(self.table.item(row, 2).text())
+            except (ValueError, TypeError):
+                raise ValueError(f"{label} has an invalid timestamp. Use HH:MM:SS,mmm.") from None
+            if start < 0 or end < 0:
+                raise ValueError(f"{label} has a negative timestamp.")
             if end < start:
-                raise ValueError(f"Cue {row + 1} ends before it starts.")
+                raise ValueError(f"{label} ends before it starts.")
             text = self.table.item(row, 4).text().strip()
-            if text and self.transcript:
-                segment = Segment.from_dict(self.transcript.segments[row].to_dict())
-                segment.id = len(segments) + 1
-                segment.start = start
-                segment.end = end
-                segment.speaker = self.table.item(row, 3).text().strip()
-                segment.text = text
-                segments.append(segment)
+            if not text:
+                raise ValueError(f"{label} has no text. Type the dialogue, or select it and use Delete cue.")
+            uid = self.table.item(row, 0).data(Qt.ItemDataRole.UserRole)
+            original = originals.get(uid)
+            segment = Segment.from_dict(original.to_dict()) if original else Segment(0, start, end, text)
+            segment.id = len(segments) + 1
+            segment.start = start
+            segment.end = end
+            segment.speaker = self.table.item(row, 3).text().strip()
+            segment.text = text
+            segments.append(segment)
         return segments
 
     def _save(self) -> None:
@@ -614,10 +665,12 @@ class ComparePage(ScrollPage):
     export_requested = Signal()
     back_requested = Signal()
     choose_reference_requested = Signal()
+    rerun_requested = Signal()
 
     def __init__(self):
         super().__init__()
         self.comparison: ComparisonResult | None = None
+        self.comparison_state = "current"
         header = QHBoxLayout()
         header.addWidget(page_title("Transcript comparison", "Review wording, missing cues, and synchronization against your reference workbook."), 1)
         self.export_button = QPushButton("▦  Export comparison")
@@ -632,11 +685,23 @@ class ComparePage(ScrollPage):
         metrics = QHBoxLayout()
         metrics.setSpacing(12)
         self.metric_labels = []
-        for value, label in [("—", "Text match"), ("—", "Word error rate"), ("—", "Matched cues"), ("—", "Avg. timing delta")]:
+        for value, label in [("—", "Cue text match"), ("—", "Word error rate"), ("—", "Matched cues"), ("—", "Avg. timing delta")]:
             metric, value_label = metric_card(value, label)
             self.metric_labels.append(value_label)
             metrics.addWidget(metric, 1)
         self.layout.addLayout(metrics)
+        stale_row = QHBoxLayout()
+        self.stale_label = QLabel()
+        self.stale_label.setObjectName("WarningPill")
+        self.stale_label.setWordWrap(True)
+        stale_row.addWidget(self.stale_label, 1)
+        self.rerun_button = QPushButton("↻  Re-run comparison")
+        self.rerun_button.clicked.connect(self.rerun_requested)
+        stale_row.addWidget(self.rerun_button)
+        self.stale_widget = QWidget()
+        self.stale_widget.setLayout(stale_row)
+        self.stale_widget.hide()
+        self.layout.addWidget(self.stale_widget)
         comparison_card, layout = card()
         toolbar = QHBoxLayout()
         self.filter_combo = QComboBox()
@@ -671,8 +736,16 @@ class ComparePage(ScrollPage):
         self.layout.addWidget(back)
         self.layout.addStretch()
 
-    def set_comparison(self, comparison: ComparisonResult) -> None:
+    def set_comparison(self, comparison: ComparisonResult, state: str = "current") -> None:
+        """`state` is "current", "outdated" (transcript edited since), or "unverified" (legacy report)."""
         self.comparison = comparison
+        self.comparison_state = state
+        messages = {
+            "outdated": "⚠  This comparison was made before your latest transcript edits. Its rows and scores are out of date.",
+            "unverified": "⚠  This comparison was saved by an older LocalScribe version and may not reflect later edits.",
+        }
+        self.stale_label.setText(messages.get(state, ""))
+        self.stale_widget.setVisible(state in messages)
         self.names_label.setText(f"{comparison.transcript_name}   ↔   {comparison.reference_name}")
         values = [
             f"{comparison.metrics['similarity']:.1f}%", f"{comparison.metrics['wer']:.1f}%",

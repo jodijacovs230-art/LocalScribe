@@ -13,9 +13,12 @@ dependencies = [
   "openpyxl>=3.1,<4",
   "openai-whisper==20250625",
   "numpy>=1.26,<3",
-  "torch==2.5.1",
-  "torchaudio==2.5.1",
-  "speechbrain==1.0.3",
+  # torch <=2.5.1 is affected by CVE-2025-32434. 2.14.x is the newest line with
+  # prebuilt Pascal (GTX 10xx, sm_61) CUDA kernels, via the PyTorch cu126 index.
+  # Install through setup_localscribe.ps1, which selects the cu126 or CPU build.
+  "torch==2.14.1",
+  "torchaudio==2.11.0",
+  "speechbrain==1.1.2",
   "huggingface_hub>=0.24,<1",
 ]
 

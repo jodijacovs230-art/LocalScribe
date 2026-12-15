@@ -1,8 +1,12 @@
+# Direct dependencies. For a reproducible install use setup_localscribe.ps1, which
+# installs torch/torchaudio from the PyTorch cu126 or CPU index and then
+# requirements-lock.txt. A plain `pip install torch==2.14.1` from PyPI on Windows
+# gives a CPU-only build.
 PySide6-Essentials>=6.8,<7
 openpyxl>=3.1,<4
 openai-whisper==20250625
 numpy>=1.26,<3
-torch==2.5.1
-torchaudio==2.5.1
-speechbrain==1.0.3
+torch==2.14.1
+torchaudio==2.11.0
+speechbrain==1.1.2
 huggingface_hub>=0.24,<1

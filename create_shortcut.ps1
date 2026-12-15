@@ -18,7 +18,8 @@ $shortcut.TargetPath = $pythonw
 $shortcut.Arguments = "-m localscribe"
 $shortcut.WorkingDirectory = $project
 $shortcut.Description = "Private full-duration Whisper transcription with Excel comparison"
-$shortcut.IconLocation = "$pythonw,0"
+$icon = Join-Path $project "assets\localscribe.ico"
+$shortcut.IconLocation = if (Test-Path $icon) { "$icon,0" } else { "$pythonw,0" }
 $shortcut.WindowStyle = 1
 $shortcut.Save()
 Write-Host "Desktop shortcut created: $shortcutPath"

@@ -1,0 +1,46 @@
+# LocalScribe runtime lock (everything except torch/torchaudio).
+# Tested 16 Dec 2026 on Windows 10 x64, Python 3.11, together with
+#   torch==2.14.1 + torchaudio==2.11.0 from the PyTorch cu126 index (GTX 1050 Ti, sm_61)
+#   and the same versions from the PyTorch CPU index.
+# setup_localscribe.ps1 installs torch/torchaudio first from the selected PyTorch index,
+# then this file from PyPI. Regenerate only after re-running the smoke tests in README.md.
+certifi==2026.11.20
+cffi==2.1.1
+charset-normalizer==3.5.3
+cloudpickle==3.1.3
+colorama==0.4.6
+et_xmlfile==2.0.0
+filelock==4.6.1
+fsspec==2026.9.0
+huggingface_hub==0.36.2
+HyperPyYAML==1.2.3
+idna==3.22
+Jinja2==3.1.6
+joblib==1.6.0
+llvmlite==0.50.0
+MarkupSafe==3.0.4
+more-itertools==11.2.1
+mpmath==1.3.0
+networkx==3.6.1
+numba==0.68.1
+numpy==2.4.6
+openai-whisper==20250625
+openpyxl==3.1.5
+packaging==26.4
+pycparser==3.12
+PySide6_Essentials==6.12.1
+PyYAML==6.0.5
+regex==2026.12.10
+requests==2.34.2
+ruamel.yaml==0.18.17
+ruamel.yaml.clib==0.2.15
+scipy==1.17.1
+sentencepiece==0.2.3
+shiboken6==6.12.1
+soundfile==0.14.0
+speechbrain==1.1.2
+sympy==1.14.0
+tiktoken==0.14.0
+tqdm==4.70.2
+typing_extensions==4.16.0
+urllib3==2.8.1

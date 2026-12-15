@@ -11,23 +11,34 @@ import sys
 import tempfile
 import traceback
 import wave
+from uuid import uuid4
 
 from .comparison import compare_transcript, load_excel_segments
-from .exporters import export_comparison_xlsx, export_transcript_xlsx
+from .exporters import ExportIssues, export_comparison_xlsx, export_transcript_xlsx
 from .longform import (
     CHUNK_SECONDS, build_chunks, checkpoint_file, checkpoint_segments,
     job_fingerprint_options, load_checkpoint, make_job_id, save_checkpoint,
 )
 from .models import Transcript, Segment, format_timecode
+from .protocol import CANCELLED_EXIT_CODE, EVENT_PREFIX
 from .settings import ACCURACY_JOB_KEYS, AppSettings, parse_temperature_fallback
 from .speakers import LocalSpeakerEncoder, SpeakerClusterState, SpeakerOptions
 
-EVENT_PREFIX = "LOCALSCRIBE_EVENT "
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
+
+
+class JobCancelled(Exception):
+    """Raised at a safe point after the GUI requested cancellation."""
 
 
 def emit(event: str, **payload) -> None:
     print(EVENT_PREFIX + json.dumps({"event": event, **payload}), flush=True)
+
+
+def check_cancelled(job: dict) -> None:
+    cancel_file = job.get("cancel_file")
+    if cancel_file and Path(cancel_file).exists():
+        raise JobCancelled()
 
 
 def run_command(command: list[str]) -> subprocess.CompletedProcess:
@@ -61,6 +72,26 @@ def apply_process_priority(profile: str) -> None:
             os.nice(5)
     except (OSError, AttributeError):
         pass
+
+
+def cuda_support(torch) -> tuple[bool, str]:
+    """Whether CUDA is present *and* this PyTorch build has kernels for the GPU."""
+    if not torch.cuda.is_available():
+        return False, "GPU acceleration was requested but CUDA is unavailable; using CPU instead."
+    major, minor = torch.cuda.get_device_capability(0)
+    capability = major * 10 + minor
+    for arch in torch.cuda.get_arch_list():
+        kind, _, number = arch.partition("_")
+        if not number.isdigit():
+            continue
+        built = int(number)
+        # SASS runs on the same major version with an equal/higher minor; PTX runs on newer GPUs.
+        if (kind == "sm" and built // 10 == major and built <= capability) or (kind == "compute" and built <= capability):
+            return True, ""
+    return False, (
+        f"This PyTorch build has no kernels for {torch.cuda.get_device_name(0)} (sm_{major}{minor}); using CPU instead. "
+        "Re-run setup_localscribe.ps1 to install a compatible build."
+    )
 
 
 def safe_name(value: str) -> str:
@@ -188,14 +219,19 @@ def transcribe_job(job: dict) -> dict:
         job_fingerprint_options(job),
     ))
     checkpoint_path = checkpoint_file(data_dir, job_id)
+    check_cancelled(job)
     duration = probe_duration(source)
     chunk_seconds = float(job.get("chunk_seconds", CHUNK_SECONDS))
     chunks = build_chunks(duration, chunk_seconds=chunk_seconds)
     start_index = 0
     segments: list[Segment] = []
     detected_language = ""
+    # Fixed for the life of the job (persisted in the checkpoint) so a retried
+    # finalization overwrites its own output instead of creating a duplicate.
+    transcript_id = uuid4().hex[:12]
     if checkpoint_path.exists():
         checkpoint = load_checkpoint(checkpoint_path, job_id)
+        transcript_id = str(checkpoint.get("transcript_id") or transcript_id)
         start_index = int(checkpoint["next_chunk"])
         segments = checkpoint_segments(checkpoint)
         detected_language = str(checkpoint.get("detected_language", ""))
@@ -229,9 +265,13 @@ def transcribe_job(job: dict) -> dict:
             torch.set_num_interop_threads(max(1, min(2, settings.cpu_threads)))
         except RuntimeError:
             pass
-        device = "cuda" if settings.use_gpu and torch.cuda.is_available() else "cpu"
-        if settings.use_gpu and not torch.cuda.is_available():
-            emit("notice", message="GPU acceleration was requested but CUDA is unavailable; using CPU instead.")
+        device = "cpu"
+        if settings.use_gpu:
+            usable, reason = cuda_support(torch)
+            if usable:
+                device = "cuda"
+            else:
+                emit("notice", message=reason)
         model = whisper.load_model(model_name, device=device, download_root=str(models_dir))
         if speaker_options.enabled:
             emit("progress", percent=14, message="Loading local speaker identification · first use may download the encoder…")
@@ -259,9 +299,14 @@ def transcribe_job(job: dict) -> dict:
     if prompt:
         options["initial_prompt"] = prompt
 
-    with tempfile.TemporaryDirectory(prefix="localscribe-chunks-") as temporary_directory:
+    # Temporary audio lives in the GUI-managed job folder, which the GUI removes
+    # even if this process is force-stopped. Standalone runs use a temp folder.
+    work_dir = job.get("work_dir")
+    temporary_context = tempfile.TemporaryDirectory(prefix="localscribe-chunks-", dir=work_dir or None)
+    with temporary_context as temporary_directory:
         audio_path = Path(temporary_directory) / "current-chunk.wav"
         for index in range(start_index, len(chunks)):
+            check_cancelled(job)
             chunk = chunks[index]
             known_duration = duration > 0 and chunk.end > 0
             if known_duration:
@@ -274,6 +319,7 @@ def transcribe_job(job: dict) -> dict:
             extract_chunk(ffmpeg, source, audio_path, chunk, known_duration)
             if not known_duration:
                 duration = wav_duration(audio_path)
+            check_cancelled(job)
 
             chunk_options = dict(options)
             if language == "auto" and detected_language:
@@ -321,6 +367,7 @@ def transcribe_job(job: dict) -> dict:
                 checkpoint_path, job_id, duration, chunks, index + 1, segments,
                 detected_language, chunk_seconds,
                 speaker_state.to_dict() if speaker_options.enabled else None,
+                transcript_id=transcript_id,
             )
             if known_duration:
                 percent = min(92, 18 + int(72 * chunk.end / duration))
@@ -330,9 +377,11 @@ def transcribe_job(job: dict) -> dict:
                 message = "Reached end-of-file · saving transcript…"
             emit("progress", percent=percent, message=message)
 
+    check_cancelled(job)
     emit("progress", percent=94, message="Formatting the complete full-duration transcript…")
     segments = deduplicate_boundary_segments(segments)
     transcript = Transcript(
+        id=transcript_id,
         title=source.stem,
         source_path=str(source),
         reference_path=reference_path,
@@ -345,26 +394,53 @@ def transcribe_job(job: dict) -> dict:
     basename = f"{safe_name(transcript.title)}_{transcript.id}"
     json_path = library_dir / f"{basename}.json"
     excel_path = exports_dir / f"{basename}_transcript.xlsx"
-    transcript.excel_path = str(excel_path)
+    # Stage 1 (required): commit the authoritative transcript JSON.
     transcript.save(json_path)
-    export_transcript_xlsx(transcript, excel_path)
-    transcript.save(json_path)
+    emit("committed", transcript_path=str(json_path))
+    warnings: list[str] = []
 
+    # Stage 2 (optional): Excel transcript. Failure must not hide the transcript.
+    issues = ExportIssues()
+    excel_output = ""
+    try:
+        export_transcript_xlsx(transcript, excel_path, issues)
+        excel_output = str(excel_path)
+        transcript.excel_path = excel_output
+        transcript.save(json_path)
+        warnings.extend(f"Excel transcript: {message}" for message in issues.messages())
+    except Exception as error:
+        warnings.append(f"The transcript was saved, but the Excel export failed: {error}")
+
+    # Stage 3 (optional): reference comparison.
     comparison_path = ""
     comparison_json_path = ""
     if reference_path:
         emit("progress", percent=97, message="Comparing the complete transcript against the reference workbook…")
-        reference = load_excel_segments(reference_path)
-        comparison = compare_transcript(transcript, reference, Path(reference_path).name)
-        comparison_path = str(exports_dir / f"{basename}_comparison.xlsx")
-        export_comparison_xlsx(comparison, comparison_path)
-        comparison_json_path = str(data_dir / "comparisons" / f"{basename}_comparison.json")
-        comparison.save(comparison_json_path)
+        try:
+            reference = load_excel_segments(reference_path)
+            comparison = compare_transcript(transcript, reference, Path(reference_path).name)
+            comparison_json_path = str(data_dir / "comparisons" / f"{basename}_comparison.json")
+            comparison.save(comparison_json_path)
+            candidate = str(exports_dir / f"{basename}_comparison.xlsx")
+            comparison_issues = ExportIssues()
+            try:
+                export_comparison_xlsx(comparison, candidate, comparison_issues)
+                comparison_path = candidate
+                warnings.extend(f"Comparison workbook: {message}" for message in comparison_issues.messages())
+            except Exception as error:
+                warnings.append(f"The comparison was computed, but its Excel report could not be written: {error}")
+        except Exception as error:
+            comparison_json_path = ""
+            warnings.append(
+                f"The transcript was saved, but the comparison with “{Path(reference_path).name}” failed: {error}. "
+                "You can retry from Compare with Excel."
+            )
     checkpoint_path.unlink(missing_ok=True)
     emit("progress", percent=100, message=f"Complete · {duration_label(transcript.duration)} processed · {len(segments)} cues")
     return {
         "transcript_path": str(json_path),
-        "excel_path": str(excel_path),
+        "excel_path": excel_output,
+        "warnings": warnings,
         "comparison_path": comparison_path,
         "comparison_json_path": comparison_json_path,
         "segment_count": len(segments),
@@ -384,6 +460,9 @@ def main() -> int:
         result = transcribe_job(job)
         emit("result", **result)
         return 0
+    except JobCancelled:
+        emit("notice", message="Cancelled · completed chunks remain saved for resuming.")
+        return CANCELLED_EXIT_CODE
     except Exception as error:
         traceback.print_exc()
         emit("error", message=str(error))
